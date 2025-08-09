@@ -68,8 +68,37 @@ parser.add_argument('--gpu', default=None, type=int,
                     help='GPU id to use.')
 parser.add_argument('--root_log',type=str, default='log')
 parser.add_argument('--root_model', type=str, default='checkpoint')
+
+parser.add_argument('--brce_alpha', type=float, default=1.0, help='BRCE strength α')
+parser.add_argument('--brce_color', type=str, default='white', choices=['white','black'],
+                    help='baseline color for BRCE')
+parser.add_argument('--brce_update_freq', type=int, default=1,
+                    help='recompute baseline b every N epochs (BRCE)')
+
 best_acc1 = 0
 
+def _ds_stats(name):
+    name = name.lower()
+    if name == 'cifar10':
+        mean = (0.4914, 0.4822, 0.4465)
+        std  = (0.2023, 0.1994, 0.2010)
+    elif name == 'cifar100':
+        mean = (0.4914, 0.4822, 0.4465)
+        std  = (0.2023, 0.1994, 0.2010)
+    else:
+        raise ValueError(f'Unknown dataset for BRCE: {name}')
+    return torch.tensor(mean, device='cuda'), torch.tensor(std, device='cuda')
+
+def make_normalized_color(args, color01: float, hw=(32,32)):
+    """color01 ∈ [0,1]，返回已按数据集统计 Normalize 的 (1,3,H,W)"""
+    H,W = hw
+    mean, std = _ds_stats(args.dataset)
+    rgb = torch.tensor([color01, color01, color01], device='cuda', dtype=torch.float32)
+    x = torch.empty((1,3,H,W), device='cuda', dtype=torch.float32)
+    x[:,0,:,:] = (rgb[0]-mean[0]) / std[0]
+    x[:,1,:,:] = (rgb[1]-mean[1]) / std[1]
+    x[:,2,:,:] = (rgb[2]-mean[2]) / std[2]
+    return x
 
 def main():
     args = parser.parse_args()
@@ -116,6 +145,19 @@ def main_worker(gpu, ngpus_per_node, args):
     optimizer = torch.optim.SGD(model.parameters(), args.lr,
                                 momentum=args.momentum,
                                 weight_decay=args.weight_decay)
+
+    # -------- BRCE: 初次计算 b --------
+    model.eval()
+    with torch.no_grad():
+        if args.brce_color == 'white':
+            base = make_normalized_color(args, 1.0, hw=(32, 32))
+        else:
+            base = make_normalized_color(args, 0.0, hw=(32, 32))
+        b_full = model(base)  # shape [1,C] 或 (logits,) 取决于你的模型返回
+        if isinstance(b_full, (list, tuple)):
+            b_full = b_full[0]
+        args.b = b_full.squeeze(0)  # [C]
+    model.train()
 
     # optionally resume from a checkpoint
     if args.resume:
@@ -181,6 +223,20 @@ def main_worker(gpu, ngpus_per_node, args):
         f.write(str(args))
     tf_writer = SummaryWriter(log_dir=os.path.join(args.root_log, args.store_name))
     for epoch in range(args.start_epoch, args.epochs):
+
+        if epoch % args.brce_update_freq == 0:
+            model.eval()
+            with torch.no_grad():
+                if args.brce_color == 'white':
+                    base = make_normalized_color(args, 1.0, hw=(32, 32))
+                else:
+                    base = make_normalized_color(args, 0.0, hw=(32, 32))
+                b_full = model(base)
+                if isinstance(b_full, (list, tuple)):
+                    b_full = b_full[0]
+                args.b = b_full.squeeze(0)
+            model.train()
+
         adjust_learning_rate(optimizer, epoch, args)
 
         if args.train_rule == 'None':
@@ -213,6 +269,12 @@ def main_worker(gpu, ngpus_per_node, args):
             criterion = LDAMLoss(cls_num_list=cls_num_list, max_m=0.5, s=30, weight=per_cls_weights).cuda(args.gpu)
         elif args.loss_type == 'Focal':
             criterion = FocalLoss(weight=per_cls_weights, gamma=1).cuda(args.gpu)
+        elif args.loss_type == 'BRCE':
+            # BRCE+CE：先减 α·b，再做 CE
+            criterion = nn.CrossEntropyLoss(weight=per_cls_weights).cuda(args.gpu)
+        elif args.loss_type == 'BRCE_LDAM':
+            # BRCE→LDAM：先减 α·b，再过 LDAM margin
+            criterion = LDAMLoss(cls_num_list=cls_num_list, max_m=0.5, s=30, weight=per_cls_weights).cuda(args.gpu)
         else:
             warnings.warn('Loss type is not listed')
             return
@@ -263,6 +325,9 @@ def train(train_loader, model, criterion, optimizer, epoch, args, log, tf_writer
 
         # compute output
         output = model(input)
+        # loss = criterion(output, target)
+        if args.loss_type in ['BRCE', 'BRCE_LDAM']:
+            output = output - args.brce_alpha * args.b
         loss = criterion(output, target)
 
         # measure accuracy and record loss
@@ -317,6 +382,14 @@ def validate(val_loader, model, criterion, epoch, args, log=None, tf_writer=None
 
             # compute output
             output = model(input)
+            # loss = criterion(output, target)
+            if args.brce_color == 'white':
+                base = make_normalized_color(args, 1.0, hw=(32, 32))
+            else:
+                base = make_normalized_color(args, 0.0, hw=(32, 32))
+            b_eval = model(base)
+            if args.loss_type in ['BRCE', 'BRCE_LDAM']:
+                output = output - args.brce_alpha * b_eval
             loss = criterion(output, target)
 
             # measure accuracy and record loss
