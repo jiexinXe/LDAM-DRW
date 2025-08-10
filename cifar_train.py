@@ -132,7 +132,8 @@ def main_worker(gpu, ngpus_per_node, args):
     # create model
     print("=> creating model '{}'".format(args.arch))
     num_classes = 100 if args.dataset == 'cifar100' else 10
-    use_norm = True if args.loss_type == 'LDAM' else False
+    # use_norm = True if args.loss_type == 'LDAM' else False
+    use_norm = True if (args.loss_type in ['LDAM', 'BRCE_LDAM', 'BRCE'] or args.brce_use_norm) else False
     model = models.__dict__[args.arch](num_classes=num_classes, use_norm=use_norm)
 
     if args.gpu is not None:
@@ -157,6 +158,7 @@ def main_worker(gpu, ngpus_per_node, args):
         if isinstance(b_full, (list, tuple)):
             b_full = b_full[0]
         args.b = b_full.squeeze(0)  # [C]
+        args.b = args.b - args.b.mean()
     model.train()
 
     # optionally resume from a checkpoint
@@ -235,6 +237,7 @@ def main_worker(gpu, ngpus_per_node, args):
                 if isinstance(b_full, (list, tuple)):
                     b_full = b_full[0]
                 args.b = b_full.squeeze(0)
+                args.b = args.b - args.b.mean()
             model.train()
 
         adjust_learning_rate(optimizer, epoch, args)
@@ -255,6 +258,7 @@ def main_worker(gpu, ngpus_per_node, args):
         elif args.train_rule == 'DRW':
             train_sampler = None
             idx = epoch // 160
+            # idx = 0 if epoch < 20 else 1
             betas = [0, 0.9999]
             effective_num = 1.0 - np.power(betas[idx], cls_num_list)
             per_cls_weights = (1.0 - betas[idx]) / np.array(effective_num)
@@ -388,6 +392,7 @@ def validate(val_loader, model, criterion, epoch, args, log=None, tf_writer=None
             else:
                 base = make_normalized_color(args, 0.0, hw=(32, 32))
             b_eval = model(base)
+            b_eval = b_eval - b_eval.mean()
             if args.loss_type in ['BRCE', 'BRCE_LDAM']:
                 output = output - args.brce_alpha * b_eval
             loss = criterion(output, target)
